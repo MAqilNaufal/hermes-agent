@@ -29,6 +29,8 @@ class TurnContext:
     progress_grouping: str = "grouped"
     tool_progress_enabled: bool = False
     progress_queue: Any = None
+    subagent_feed_lock: Any = None
+    subagent_progress_stopped: set[str] = field(default_factory=set)
     log_queue: Any = None
     # mutable single-element containers (shared with the outer body)
     last_progress_msg: list = field(default_factory=lambda: [None])

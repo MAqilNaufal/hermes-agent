@@ -10,6 +10,30 @@ The `delegate_task` tool spawns child AIAgent instances with isolated context, i
 
 Top-level model calls run in the background wherever the session can receive a later message. Hermes returns a handle immediately so the conversation can continue, then posts the result back as a new message. One-shot runs, cron jobs, Kanban workers, stateless API requests and [inline gateway chats](#messaging-chats-without-interim-messages) wait for their children inside the call, as does a call made while the background pool is full. An orchestrator subagent waits for its own workers so it can synthesize their results before returning.
 
+## Named per-tool progress in Telegram
+
+With chat tool progress enabled, Telegram receives each child's tool-start event, not just
+five-tool batch summaries. Prefix a task goal with a name and workstream to label the feed:
+
+```python
+delegate_task(tasks=[{
+    "goal": "[Bima · Backend] Diagnose the parser failure",
+    "context": "Read and test only; do not deploy or access unrelated services."
+}])
+```
+
+Messages carry the label, runtime child ID, per-child tool counter, tool name and a bounded,
+secret-redacted argument preview. Without a label, the task goal and child ID identify the
+worker. Repeated calls remain separate events. This is a tool-start feed, not a stream of
+raw tool results, private reasoning, or every assistant text delta.
+
+The feed retains the captured origin and uses the gateway's existing platform-notice routing
+and privacy rules. It continues after the parent yields to a background child, independently
+of the parent's drained progress queue. Sends are serialized per originating turn; interruption
+is rechecked before delivery. Disabled/log-only progress and scheduled heartbeats stay silent.
+Other platforms keep their existing behavior. Transport availability still governs delivery;
+this feed is not a durable replay log.
+
 ## Completion delivery
 
 Messaging gateways acknowledge background completions only after their adapter actually

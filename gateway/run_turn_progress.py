@@ -209,7 +209,12 @@ class GatewayTurnProgressMixin:
                 logger.debug("Local viewer progress publish failed for %s", event_type, exc_info=True)
         # Failed subagent → one clean user-facing notice, handled FIRST, before every progress-queue
         # gate: platforms with tool_progress off must still hear about a dead delegation.
+        if event_type == "subagent.tool":
+            self._progress_subagent_tool(tool_name, preview, args, kwargs)
+            return
         if event_type == "subagent.complete":
+            if kwargs.get("status") in {"interrupted", "cancelled"}:
+                ctx.subagent_progress_stopped.add(str(kwargs.get("subagent_id", "")))
             self._progress_subagent_notice(preview, kwargs)
             return
         self._progress_live_status(event_type, tool_name, args)
@@ -258,6 +263,47 @@ class GatewayTurnProgressMixin:
         msg = self._progress_build_message(tool_name, preview, args)
         if msg is not None:
             self._progress_emit(msg)
+
+    def _progress_subagent_tool(self, tool_name, preview, args, kwargs: dict) -> None:
+        """Mirror child tool starts to Telegram, independently of the parent's turn queue."""
+        ctx = self._ctx
+        if (not ctx.tool_progress_enabled or ctx.scheduled_heartbeat
+                or ctx.progress_mode in {"off", "log"} or ctx.source.platform != Platform.TELEGRAM
+                or self._agent_interrupted() or not tool_name or tool_name == "_thinking"):
+            return
+        from agent.display import build_tool_preview
+        from tools.delegation_redaction import redact_child_text, redact_child_value
+
+        child_id = str(kwargs.get("subagent_id") or "")
+        if not child_id or child_id in ctx.subagent_progress_stopped:
+            return
+        goal = redact_child_text(str(kwargs.get("goal") or ""), force=True)
+        named = re.match(r"^\[([^\]\r\n]{1,80})\]", goal)
+        label = named.group(1) if named else goal[:80] or "Subagent"
+        label = re.sub(r"[\x00-\x1f\[\]`*<>]", "", label)
+        safe_args = redact_child_value(args or {}, force=True)
+        detail = build_tool_preview(tool_name, safe_args, max_len=1200)
+        if not detail:
+            detail = redact_child_text(str(preview or ""), force=True)[:1200]
+        message = redact_child_text(
+            f"[{label} | {child_id} #{kwargs.get('tool_count', '?')}] "
+            f"{tool_name}\n{detail or ''}", force=True,
+        )
+        self._schedule(
+            self._send_subagent_tool_progress(child_id, message),
+            log_message="Subagent tool progress delivery failed",
+        )
+
+    async def _send_subagent_tool_progress(self, child_id: str, message: str) -> None:
+        ctx = self._ctx
+        # Async delegates outlive the parent's queue and _run_still_current guard. Retain the
+        # captured origin, serialize sends, and recheck stop after waiting for preceding sends.
+        if ctx.subagent_feed_lock is None:
+            ctx.subagent_feed_lock = asyncio.Lock()
+        async with ctx.subagent_feed_lock:
+            if self._agent_interrupted() or child_id in ctx.subagent_progress_stopped:
+                return
+            await self._runner._deliver_platform_notice(ctx.source, message)
 
     def _progress_subagent_notice(self, preview, kwargs: dict) -> None:
         """Only terminal failure statuses render (same notice rail as credit warnings)."""
