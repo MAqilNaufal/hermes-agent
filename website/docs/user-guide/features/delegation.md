@@ -22,9 +22,11 @@ delegate_task(tasks=[{
 }])
 ```
 
-Messages show a short bold agent/workstream label, the native tool icon and tool name.
-Terminal commands appear in a fenced bash block, preserving multiple lines rather than
-collapsing them to a command count (bounded to 3000 characters after secret redaction).
+Messages reuse the native Hermes progress renderer, with only a small inline
+`[Name · Workstream]` prefix. Native icons, friendly verbs, shell blocks, preview limits
+and the current verbosity setting are preserved; there is no separate child format.
+Secret redaction happens before native rendering. Child messages are not registered for
+parent-turn progress cleanup, so their history remains when the parent finishes.
 Runtime IDs, tool counters and raw task instructions stay out of the visible header.
 Without an explicit label, a short Agent N fallback is used. Prefer explicit unique
 name/workstream labels across batches. Repeated calls remain separate events. This is a tool-start feed, not a stream of

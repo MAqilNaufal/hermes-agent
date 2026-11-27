@@ -13,7 +13,12 @@ from gateway.turn_context import TurnContext
 class Harness(GatewayTurnProgressMixin):
     def __init__(self, *, active=True, enabled=True):
         self.pending = []
-        self._runner = SimpleNamespace(_deliver_platform_notice=AsyncMock())
+        self._runner = SimpleNamespace(
+            _deliver_platform_notice=AsyncMock(),
+            _delivery_adapter_for=lambda source: SimpleNamespace(
+                supports_code_blocks=True, format_tool_preview=lambda preview: preview.text,
+            ),
+        )
         self._ctx = TurnContext(
             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id="123", thread_id="709"),
             tool_progress_enabled=enabled, progress_mode="all",
@@ -58,23 +63,46 @@ async def test_secrets_are_redacted_before_preview_truncation():
     await h.flush()
     text = h._runner._deliver_platform_notice.call_args.args[1]
     assert secret not in text
-    assert "Bearer ***" in text
-    assert "```bash\n" in text and text.endswith("```")
+    assert "```\n" in text and text.endswith("```")
     assert "terminal" in text
     from agent.display import get_tool_emoji
-    assert get_tool_emoji("terminal") in text
+    assert get_tool_emoji("terminal", default="⚙️") in text
 
 
 @pytest.mark.asyncio
-async def test_multiline_shell_is_not_replaced_with_command_count():
-    h = Harness()
-    command = "git status --short\npython3 test_xyz_cluster.py\nprintf done"
-    h.emit(args={"command": command}, preview="git status --short + 2 commands")
-    await h.flush()
-    text = h._runner._deliver_platform_notice.call_args.args[1]
-    assert "```bash\n" + command + "\n```" in text
-    assert "+ 2 commands" not in text
-    assert text.startswith("**Bima · Backend**")
+async def test_native_renderer_parity_and_parent_state_isolation():
+    from copy import copy
+    from dataclasses import replace
+    from queue import Queue
+    from tools.delegation_redaction import redact_child_value, redact_child_text
+
+    cases = [
+        ("terminal", {"command": "git status --short\npython3 test_xyz_cluster.py"}, "command preview"),
+        ("read_file", {"path": "AGENTS.md"}, "AGENTS.md"),
+        ("skill_view", {"name": "hermes-agent"}, "hermes-agent"),
+        ("vision_analyze", {"image_url": "image.png", "question": "Check layout"}, "Check layout"),
+    ]
+    for mode in ["all", "new", "verbose"]:
+        for tool, args, preview in cases:
+            h = Harness(active=False)
+            h._ctx.progress_mode = mode
+            parent_queue = Queue()
+            h._ctx.progress_queue = parent_queue
+            h._ctx.last_was_terminal_block[0] = True
+            h._ctx._cleanup_progress = True
+            h._ctx._cleanup_msg_ids = ["parent-message"]
+            oracle = copy(h)
+            oracle._ctx = replace(h._ctx, progress_queue=Queue(), last_was_terminal_block=[False])
+            expected = oracle._progress_build_message(tool, redact_child_text(preview, force=True), redact_child_value(args, force=True))
+            if expected is None:
+                expected = oracle._ctx.progress_queue.get_nowait()
+            h.emit(tool_name=tool, args=args, preview=preview)
+            await h.flush()
+            text = h._runner._deliver_platform_notice.call_args.args[1]
+            assert text == "[Bima · Backend] " + expected
+            assert parent_queue.empty()
+            assert h._ctx.last_was_terminal_block == [True]
+            assert h._ctx._cleanup_msg_ids == ["parent-message"]
 
 
 @pytest.mark.asyncio
