@@ -46,7 +46,7 @@ async def test_each_tool_reaches_original_thread_even_after_parent_yields(active
     assert all(c.args[0] is h._ctx.source for c in calls)
     assert "Bima · Backend" in calls[0].args[1]
     assert "Nara · QA" in calls[1].args[1]
-    assert "#2" in calls[2].args[1]
+    assert "sa-1" not in calls[2].args[1] and "#2" not in calls[2].args[1]
     assert all("terminal" in c.args[1] for c in calls)
 
 
@@ -59,6 +59,22 @@ async def test_secrets_are_redacted_before_preview_truncation():
     text = h._runner._deliver_platform_notice.call_args.args[1]
     assert secret not in text
     assert "Bearer ***" in text
+    assert "```bash\n" in text and text.endswith("```")
+    assert "terminal" in text
+    from agent.display import get_tool_emoji
+    assert get_tool_emoji("terminal") in text
+
+
+@pytest.mark.asyncio
+async def test_multiline_shell_is_not_replaced_with_command_count():
+    h = Harness()
+    command = "git status --short\npython3 test_xyz_cluster.py\nprintf done"
+    h.emit(args={"command": command}, preview="git status --short + 2 commands")
+    await h.flush()
+    text = h._runner._deliver_platform_notice.call_args.args[1]
+    assert "```bash\n" + command + "\n```" in text
+    assert "+ 2 commands" not in text
+    assert text.startswith("**Bima · Backend**")
 
 
 @pytest.mark.asyncio
@@ -96,7 +112,7 @@ async def test_unnamed_child_has_unambiguous_identity():
     h.emit(goal="Check parser")
     await h.flush()
     text = h._runner._deliver_platform_notice.call_args.args[1]
-    assert "sa-1" in text and "Check parser" in text
+    assert "Agent 1" in text and "Check parser" not in text and "sa-1" not in text
 
 
 @pytest.mark.asyncio
@@ -108,7 +124,7 @@ async def test_cancelled_child_does_not_hide_other_child_tools():
     await h.flush()
     calls = h._runner._deliver_platform_notice.call_args_list
     assert len(calls) == 1
-    assert "sa-2" in calls[0].args[1]
+    assert "Nara · QA" in calls[0].args[1]
 
 
 @pytest.mark.asyncio
@@ -132,7 +148,7 @@ async def test_sends_are_serialized_and_preview_is_bounded():
     release.set()
     await h.flush()
     assert len(messages) == 2
-    assert all(len(m) < 2000 for m in messages)
+    assert all(len(m) < 3500 for m in messages)
 
 
 @pytest.mark.asyncio
@@ -151,7 +167,7 @@ async def test_real_child_relay_preserves_all_tools_across_batch_boundary():
     messages = [c.args[1] for c in h._runner._deliver_platform_notice.call_args_list]
     assert len(messages) == 7
     assert all(f"actual-{index}" in message for index, message in enumerate(messages))
-    assert "#7" in messages[-1]
+    assert "#7" not in messages[-1] and "Bima · Integration" in messages[-1]
 
 
 @pytest.mark.asyncio

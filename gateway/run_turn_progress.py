@@ -271,7 +271,7 @@ class GatewayTurnProgressMixin:
                 or ctx.progress_mode in {"off", "log"} or ctx.source.platform != Platform.TELEGRAM
                 or self._agent_interrupted() or not tool_name or tool_name == "_thinking"):
             return
-        from agent.display import build_tool_preview
+        from agent.display import build_tool_preview, get_tool_emoji
         from tools.delegation_redaction import redact_child_text, redact_child_value
 
         child_id = str(kwargs.get("subagent_id") or "")
@@ -279,16 +279,22 @@ class GatewayTurnProgressMixin:
             return
         goal = redact_child_text(str(kwargs.get("goal") or ""), force=True)
         named = re.match(r"^\[([^\]\r\n]{1,80})\]", goal)
-        label = named.group(1) if named else goal[:80] or "Subagent"
+        label = named.group(1) if named else "Agent " + str(int(kwargs.get("task_index", 0)) + 1)
         label = re.sub(r"[\x00-\x1f\[\]`*<>]", "", label)
         safe_args = redact_child_value(args or {}, force=True)
-        detail = build_tool_preview(tool_name, safe_args, max_len=1200)
-        if not detail:
-            detail = redact_child_text(str(preview or ""), force=True)[:1200]
-        message = redact_child_text(
-            f"[{label} | {child_id} #{kwargs.get('tool_count', '?')}] "
-            f"{tool_name}\n{detail or ''}", force=True,
-        )
+        if tool_name == "terminal" and isinstance(safe_args, dict) and isinstance(safe_args.get("command"), str):
+            command = safe_args["command"].rstrip()
+            if len(command) > 3000:
+                command = command[:3000] + "\n# … preview truncated"
+            # Keep a command containing backticks inside one Telegram code block.
+            command = command.replace("```", "``\u200b`")
+            detail = f"```bash\n{command}\n```"
+        else:
+            detail = build_tool_preview(tool_name, safe_args, max_len=1200)
+            if not detail:
+                detail = redact_child_text(str(preview or ""), force=True)[:1200]
+        emoji = get_tool_emoji(tool_name)
+        message = f"**{label}**\n{emoji} {tool_name}\n{detail or ''}"
         self._schedule(
             self._send_subagent_tool_progress(child_id, message),
             log_message="Subagent tool progress delivery failed",

@@ -22,9 +22,12 @@ delegate_task(tasks=[{
 }])
 ```
 
-Messages carry the label, runtime child ID, per-child tool counter, tool name and a bounded,
-secret-redacted argument preview. Without a label, the task goal and child ID identify the
-worker. Repeated calls remain separate events. This is a tool-start feed, not a stream of
+Messages show a short bold agent/workstream label, the native tool icon and tool name.
+Terminal commands appear in a fenced bash block, preserving multiple lines rather than
+collapsing them to a command count (bounded to 3000 characters after secret redaction).
+Runtime IDs, tool counters and raw task instructions stay out of the visible header.
+Without an explicit label, a short Agent N fallback is used. Prefer explicit unique
+name/workstream labels across batches. Repeated calls remain separate events. This is a tool-start feed, not a stream of
 raw tool results, private reasoning, or every assistant text delta.
 
 The feed retains the captured origin and uses the gateway's existing platform-notice routing
