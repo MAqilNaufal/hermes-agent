@@ -34,6 +34,7 @@ import { createInterface } from 'node:readline/promises';
 import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
 import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
+import { createGroupListCache, installGroupListRoute } from './group_cache.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
@@ -416,6 +417,7 @@ function enqueueDeliveryStatus(args) {
 
 let sock = null;
 let connectionState = 'disconnected';
+const groupListCache = createGroupListCache({ statePath: path.join(SESSION_DIR, 'group-list-cooldown.json') });
 
 function emitPairEvent(event) {
   if (!PAIR_JSON) return;
@@ -458,6 +460,7 @@ async function startSocket() {
     },
   });
 
+  groupListCache.bind(sock);
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
   attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
@@ -1219,6 +1222,8 @@ app.get('/chat/:id', async (req, res) => {
   });
 });
 
+installGroupListRoute(app, groupListCache, () => !!sock && connectionState === 'connected');
+
 // Health check
 app.get('/health', (req, res) => {
   res.json({
@@ -1226,6 +1231,7 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
+    groups: groupListCache.health(),
     sendReadReceipts: SEND_READ_RECEIPTS,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
