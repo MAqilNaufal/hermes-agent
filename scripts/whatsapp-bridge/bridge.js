@@ -464,7 +464,11 @@ async function startSocket() {
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
   attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
+  let singleAttempt = process.env.WA_SINGLE_CONNECT_PORT === String(PORT);
+  const currentSocket = sock;
+  let closed = false;
   sock.ev.on('connection.update', (update) => {
+    if (sock !== currentSocket || closed) return;
     if (update.passkeyRequired && passkeySigner) {
       if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
     } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
@@ -500,6 +504,7 @@ async function startSocket() {
     }
 
     if (connection === 'close') {
+      closed = true;
       const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
       connectionState = 'disconnected';
 
@@ -516,12 +521,16 @@ async function startSocket() {
           if (reason === 515) {
             console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
           } else {
-            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
+            console.log(JSON.stringify({event: 'wa_close', reason, message: lastDisconnect?.error?.message, location: lastDisconnect?.error?.data?.location, remoteReason: lastDisconnect?.error?.data?.reason}));
           }
         }
-        scheduleReconnect(reason === 515 ? 1000 : 3000);
+        if (!singleAttempt) {
+          scheduleReconnect(reason === 515 ? 1000 : 3000, reason);
+        }
       }
     } else if (connection === 'open') {
+      singleAttempt = false;
+      scheduleReconnect.reset();
       connectionState = 'connected';
       const connectedUser = sock?.user
         ? {

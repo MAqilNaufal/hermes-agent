@@ -721,11 +721,21 @@ export function pollCreationMessageFromPayload(payload) {
  */
 export function createReconnectScheduler(startFn, {
   retryDelayMs = 5000,
+  random = Math.random,
   log = console.log,
   setTimeoutFn = setTimeout,
 } = {}) {
-  function scheduleReconnect(delayMs) {
+  let pending = false;
+  let ceiling = 120000;
+  function scheduleReconnect(delayMs, reason) {
+    if (pending) return;
+    pending = true;
+    if (reason === 405) {
+      delayMs = Math.floor(ceiling * (1 + random()) / 2);
+      ceiling = Math.min(900000, ceiling * 2);
+    }
     setTimeoutFn(() => {
+      pending = false;
       Promise.resolve()
         .then(startFn)
         .catch((err) => {
@@ -734,6 +744,7 @@ export function createReconnectScheduler(startFn, {
         });
     }, delayMs);
   }
+  scheduleReconnect.reset = () => { ceiling = 120000; };
   return scheduleReconnect;
 }
 

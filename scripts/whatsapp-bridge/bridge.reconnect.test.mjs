@@ -22,6 +22,24 @@ import {
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+// Persistent 405: duplicate close notifications share one timer; jitter stays capped.
+for (const random of [() => 0, () => 0.999999]) {
+  const timers = [];
+  let starts = 0;
+  const schedule = createReconnectScheduler(() => starts++, { random, setTimeoutFn: (fn, ms) => timers.push({fn, ms}) });
+  for (let i = 0; i < 12; i++) {
+    schedule(3000, 405); schedule(3000, 405);
+    assert.equal(timers.length, 1);
+    const {fn, ms} = timers.pop();
+    const ceiling = Math.min(900000, 120000 * 2 ** i);
+    assert.ok(ms >= ceiling / 2 && ms <= ceiling);
+    fn(); await tick();
+    assert.equal(starts, i + 1);
+  }
+  schedule.reset(); schedule(3000, 405);
+  assert.ok(timers[0].ms <= 120000);
+}
+
 // -- createReconnectScheduler ---------------------------------------------
 
 // A rejecting start function is caught and rescheduled at the retry delay;
