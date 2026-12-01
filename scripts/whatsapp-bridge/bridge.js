@@ -441,7 +441,20 @@ async function confirmPasskeyCode(code, signal) {
 
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const version = await getWAVersion();
+  let version;
+  if (process.env.WA_SARNI_ATTEMPT && path.basename(SESSION_DIR) === 'session-sarni') {
+    // Claim before network I/O so a throw or process restart cannot spend another attempt.
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(process.env.WA_SARNI_ATTEMPT, '', { flag: 'wx', mode: 0o600 });
+    const { fetchLatestWaWebVersion } = await import('@whiskeysockets/baileys');
+    const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+    if (result.isLatest !== true || result.error || !Array.isArray(result.version) || result.version.length !== 3 ||
+        !result.version.every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('Invalid live WA Web version');
+    version = result.version;
+    console.log('Sarni socket version:', version.join('.'));
+  } else {
+    version = await getWAVersion();
+  }
 
   sock = makeWASocket({
     ...(version ? { version } : {}),
