@@ -442,10 +442,17 @@ async function confirmPasskeyCode(code, signal) {
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
   let version;
-  if (process.env.WA_SARNI_ATTEMPT && path.basename(SESSION_DIR) === 'session-sarni') {
+  const budget = process.env.WA_SARNI_BUDGET;
+  if ((budget || process.env.WA_SARNI_ATTEMPT) && path.basename(SESSION_DIR) === 'session-sarni') {
     // Claim before network I/O so a throw or process restart cannot spend another attempt.
-    const { writeFileSync } = await import('node:fs');
-    writeFileSync(process.env.WA_SARNI_ATTEMPT, '', { flag: 'wx', mode: 0o600 });
+    if (budget) {
+      const { claim } = await import('./sarni-budget.mjs');
+      const wait = claim(budget);
+      if (wait) return scheduleReconnect(Math.min(wait, 3600000));
+    } else {
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(process.env.WA_SARNI_ATTEMPT, '', { flag: 'wx', mode: 0o600 });
+    }
     const { fetchLatestWaWebVersion } = await import('@whiskeysockets/baileys');
     const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
     if (result.isLatest !== true || result.error || !Array.isArray(result.version) || result.version.length !== 3 ||
