@@ -19,24 +19,22 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, BufferJSON } from '@whiskeysockets/baileys';
+import { writeFile as writeFileAsync, rename as renameAsync } from 'fs/promises';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync, appendFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
-import { createInterface } from 'node:readline/promises';
-import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
 import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { createGroupListCache, installGroupListRoute } from './group_cache.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
-import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
   addMentions,
   buildPollPayload,
@@ -47,7 +45,6 @@ import {
   buildTextSendPayload,
   createBoundedMessageStore,
   createQuotedMediaCache,
-  deliveryStatusEvent,
   extractBridgeEvent,
   getMessageContent,
   inboundReadReceiptKeys,
@@ -117,35 +114,20 @@ const AUDIO_CACHE_DIR = process.env.HERMES_AUDIO_CACHE_DIR
 // keeps serving the old behavior forever).
 let SCRIPT_HASH = '';
 try {
-  // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
-  const entryPath = fileURLToPath(import.meta.url);
-  const digest = createHash('sha256');
-  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
-    digest.update(path.basename(sourcePath));
-    digest.update('\0');
-    digest.update(readFileSync(sourcePath));
-    digest.update('\0');
-  }
-  SCRIPT_HASH = digest.digest('hex').slice(0, 16);
+  SCRIPT_HASH = createHash('sha256')
+    .update(readFileSync(fileURLToPath(import.meta.url)))
+    .digest('hex')
+    .slice(0, 16);
 } catch {}
 const PAIR_ONLY = args.includes('--pair-only');
-// Exit status the gateway adapter reads as a non-retryable "pair with a passkey first" (PASSKEY_REQUIRED_EXIT in adapter.py).
-const PASSKEY_REQUIRED_EXIT = 78;
 const PAIR_JSON = args.includes('--pair-json');
-const PASSKEY_BROWSER = getArg('passkey-browser', '');
-let passkeySigner;
-try {
-  passkeySigner = await loadPasskeySigner(PASSKEY_BROWSER, {
-    pairOnly: PAIR_ONLY, pairJson: PAIR_JSON, isTTY: process.stdin.isTTY,
-  });
-} catch (error) {
-  console.error(error.message);
-  process.exit(1);
-}
-// Per-session secret the adapter spawned us with. Loopback binding does not identify the caller:
-// any local process can POST /send on this port, so every API route demands this bearer and
-// /auth-proof lets the adapter verify a listener knows the secret before handing it over.
-const BRIDGE_TOKEN = process.env.HERMES_WHATSAPP_BRIDGE_TOKEN || '';
+// --pair <digits>: link by 8-character code instead of a QR. Half-block QR art gets
+// mangled by any log tail, viewer, or copy. Pairing has to happen INSIDE the bridge
+// because WhatsApp closes the socket with code 515 right after the code is accepted
+// and registration only completes on the reconnect that follows — a standalone
+// pairing script that exits on 515 leaves a session WhatsApp then logs straight out.
+const PAIR_PHONE = getArg('pair', '');
+let pairCodeRequested = 0;   // ms timestamp of the last requestPairingCode call
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const WHATSAPP_GROUP_POLICY = String(process.env.WHATSAPP_GROUP_POLICY || 'pairing').trim().toLowerCase();
@@ -153,6 +135,35 @@ const ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_ALLOWED_USERS || ''
 // Group authorization is by group JID, not by every participant's JID.  The
 // Python adapter still applies group policy and mention rules after intake.
 const GROUP_ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_GROUP_ALLOWED_USERS || '');
+// WA_GROUP_LOG: "*" or a comma-separated list of @g.us JIDs to archive read-only into
+// SESSION_DIR/group-log.jsonl. Opt-in because it is off for every existing bridge and
+// must stay that way. This is a SEPARATE listener from the gateway path on purpose:
+// the allowlist drops group traffic before it is ever read, so archiving inside that
+// handler would mean loosening the very check that keeps stranger DMs out.
+const GROUP_LOG = (process.env.WA_GROUP_LOG || '').trim();
+const GROUP_LOG_IDS = GROUP_LOG.split(',').map(g => g.trim()).filter(Boolean);
+const groupLogWanted = (jid) => !!GROUP_LOG && (GROUP_LOG === '*' || GROUP_LOG_IDS.includes(jid));
+const groupArchivePath = (jid, kind = 'log') => {
+  const primary = GROUP_LOG === '*' || GROUP_LOG_IDS.length <= 1 || jid === GROUP_LOG_IDS[0];
+  const suffix = primary ? '' : `-${jid.replace(/@g\.us$/, '')}`;
+  return path.join(SESSION_DIR, `group-${kind}${suffix}${kind === 'log' ? '.jsonl' : ''}`);
+};
+const historyCount = value => Math.max(1, Math.min(500, Number.parseInt(value, 10) || 100));
+if (process.env.WA_GROUP_LOG_SELFTEST === '1') {
+  if (!groupArchivePath(GROUP_LOG_IDS[0]).endsWith('/group-log.jsonl') ||
+      !groupArchivePath(GROUP_LOG_IDS[1]).endsWith(`/group-log-${GROUP_LOG_IDS[1]?.replace(/@g\.us$/, '')}.jsonl`) ||
+      historyCount(999) !== 500 || historyCount('bad') !== 100) {
+    throw new Error('group archive split self-test failed');
+  }
+  process.exit(0);
+}
+const GROUP_WATCHES = (process.env.WA_QISCUS_REASSIGN_WATCH || '').split(',').map(x => x.trim()).filter(Boolean);
+const wakeQiscusReassign = () => {
+  for (const watch of GROUP_WATCHES) {
+    const child = spawn('flock', ['-n', `/tmp/${path.basename(watch, path.extname(watch))}.lock`, process.execPath, watch], { detached: true, stdio: 'ignore' });
+    child.unref();
+  }
+};
 const DEFAULT_REPLY_PREFIX = '☤ *Hermes Agent*\n────────────\n';
 const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
   ? DEFAULT_REPLY_PREFIX
@@ -402,19 +413,6 @@ function rememberSentId(id) {
   recentlySentIds.remember(id);
 }
 
-// Receipts get their own bound: one reply to a large group brings a receipt per member, and in the
-// shared queue that burst evicted inbound messages still waiting for the next poll.
-const deliveryQueue = [];
-
-function enqueueDeliveryStatus(args) {
-  const event = deliveryStatusEvent({ ...args, isOwnSend: id => recentlySentIds.has(id) });
-  if (!event) return;
-  deliveryQueue.push(event);
-  if (deliveryQueue.length > MAX_QUEUE_SIZE) {
-    deliveryQueue.shift();
-  }
-}
-
 let sock = null;
 let connectionState = 'disconnected';
 const groupListCache = createGroupListCache({ statePath: path.join(SESSION_DIR, 'group-list-cooldown.json') });
@@ -429,18 +427,61 @@ function emitPairEvent(event) {
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
 const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
 
-async function confirmPasskeyCode(code, signal) {
-  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+// ---- creds.json durability ----------------------------------------------------------
+// Baileys persists creds with a bare `writeFile`, which truncates before it writes. A
+// process killed in that window leaves a 0-byte creds.json, and an empty creds.json reads
+// as "never paired" — the account is silently unlinked and every send 503s until someone
+// re-scans a QR. That happened on 2026-07-17 and cost 3 days of missed WhatsApp crons
+// before anyone noticed, because the only symptom was a log line.
+//
+// Two changes, both cheap:
+//   1. write to .tmp then rename (atomic on the same filesystem) so a kill mid-write
+//      leaves the previous good file untouched
+//   2. keep a .bak of the last known-good creds so a future corruption self-heals on
+//      startup instead of needing the phone again
+const CREDS_PATH = path.join(SESSION_DIR, 'creds.json');
+const CREDS_BAK = CREDS_PATH + '.bak';
+
+// PAIRED, not merely parseable. initAuthCreds() already fills noiseKey/signedIdentityKey
+// before any pairing happens, so those prove nothing — `me` and `account` are only written
+// once WhatsApp has actually linked the device. (`registered` stays false even when linked,
+// so it is not the flag to test.) Backing up an unpaired file would overwrite a good backup
+// with something that cannot log in.
+function credsLooksValid(p) {
   try {
-    const answer = await terminal.question(`Does the code ${code} match your phone? [y/N] `, { signal });
-    if (answer.trim().toLowerCase() !== 'y') throw new Error('Owner declined passkey confirmation');
-  } finally {
-    terminal.close();
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    return !!(j && j.me && j.me.id && j.account);
+  } catch { return false; }
+}
+
+// Run BEFORE useMultiFileAuthState reads the folder, so a truncated file never becomes
+// "fresh install, show a QR".
+function recoverCredsIfCorrupt() {
+  const ok = credsLooksValid(CREDS_PATH);
+  if (ok) {
+    try { writeFileSync(CREDS_BAK + '.tmp', readFileSync(CREDS_PATH)); execSync(`mv -f ${JSON.stringify(CREDS_BAK + '.tmp')} ${JSON.stringify(CREDS_BAK)}`); } catch { /* backup is best-effort */ }
+    return;
+  }
+  if (existsSync(CREDS_PATH) && credsLooksValid(CREDS_BAK)) {
+    console.log('⚠️  creds.json is corrupt/empty — restoring the last known-good copy instead of asking for a QR');
+    try { writeFileSync(CREDS_PATH, readFileSync(CREDS_BAK)); console.log('✅ creds.json restored from backup'); }
+    catch (e) { console.log('❌ restore failed:', e.message); }
   }
 }
 
+// Only writer of creds.json (Baileys' keys.set writes <category>-<id>.json), so this
+// cannot race the library's per-file mutex.
+async function atomicSaveCreds(creds) {
+  const body = JSON.stringify(creds, BufferJSON.replacer);
+  if (!body || body.length < 32) throw new Error('refusing to persist empty creds');
+  await writeFileAsync(CREDS_PATH + '.tmp', body);
+  await renameAsync(CREDS_PATH + '.tmp', CREDS_PATH);
+}
+
 async function startSocket() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  recoverCredsIfCorrupt();
+  const { state } = await useMultiFileAuthState(SESSION_DIR);
+  const saveCreds = () => atomicSaveCreds(state.creds).catch((e) => console.log('creds save failed:', e.message));
   let version;
   const budget = process.env.WA_SARNI_BUDGET;
   if ((budget || process.env.WA_SARNI_ATTEMPT) && path.basename(SESSION_DIR) === 'session-sarni') {
@@ -468,7 +509,10 @@ async function startSocket() {
     auth: state,
     logger,
     printQRInTerminal: false,
-    browser: ['Hermes Agent', 'Chrome', '120.0'],
+    // Phone-number pairing validates the platform string and rejects custom names
+    // like "Hermes Agent" with "couldn't link device". QR linking does not care, so
+    // only the --pair path swaps in a stock desktop identity.
+    browser: PAIR_PHONE ? ['Ubuntu', 'Chrome', '22.04.4'] : ['Hermes Agent', 'Chrome', '120.0'],
     syncFullHistory: false,
     markOnlineOnConnect: false,
     // Required for Baileys 7.x: without this, incoming messages that need
@@ -483,34 +527,27 @@ async function startSocket() {
   groupListCache.bind(sock);
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
-  attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
   let singleAttempt = process.env.WA_SINGLE_CONNECT_PORT === String(PORT);
   const currentSocket = sock;
   let closed = false;
   sock.ev.on('connection.update', (update) => {
     if (sock !== currentSocket || closed) return;
-    if (update.passkeyRequired && passkeySigner) {
-      if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
-    } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
-      // A paired gateway session keeps running, whether open or still logging in after a reconnect (rc13
-      // acked and ignored this request before passkey support): exiting with PASSKEY_REQUIRED_EXIT would
-      // park a working gateway as non-retryable. Pair-only still fails so setup never reports a pairing
-      // the server questioned.
-      console.warn('WhatsApp sent a passkey request to an already connected session; ignoring it.');
-    } else if (update.passkeyRequired) {
-      // The dashboard's pairing watcher only understands error events; no signer is ever loaded there.
-      emitPairEvent({ event: 'error', error: 'passkey_required' });
-      console.error('WhatsApp requires passkey verification. Pair with --passkey-browser and a local Chrome/Edge executable.');
-      process.exit(PAIR_ONLY ? 1 : PASSKEY_REQUIRED_EXIT);
-    }
-    if (update.passkeyError) {
-      // Name and message only: the cause (missing browser, cancelled prompt, declined code, failed query)
-      // is what the user needs; assertion and credential bytes never reach the error text.
-      const { name, message } = update.passkeyError;
-      console.error(`WhatsApp passkey verification failed: ${name || 'Error'}: ${message || 'unknown error'}`);
-      process.exit(1);
-    }
     const { connection, lastDisconnect, qr } = update;
+
+    // Re-request on EVERY rotation, not once per socket. The code dies with the ref it
+    // was minted from (~60s), so the only code worth showing is the newest one. Throttled
+    // so a burst of qr events cannot hammer requestPairingCode.
+    if (qr && PAIR_PHONE && Date.now() - pairCodeRequested > 15000) {
+      pairCodeRequested = Date.now();
+      sock.requestPairingCode(PAIR_PHONE)
+        .then((code) => {
+          console.log(`\n🔑 PAIRING CODE for ${PAIR_PHONE}:  ${String(code).match(/.{1,4}/g).join('-')}\n`);
+          console.log('   WhatsApp -> Settings -> Linked Devices -> Link a device');
+          console.log('   -> "Link with phone number instead", then type the code.\n');
+        })
+        .catch((e) => console.log('requestPairingCode failed: ' + (e && e.message)));
+      return;
+    }
 
     if (qr) {
       if (PAIR_JSON) {
@@ -519,6 +556,9 @@ async function startSocket() {
         console.log('\n📱 Scan this QR code with WhatsApp on your phone:\n');
         // The QR block is multi-line art; a stamp on its first row would skew it.
         qrcode.generate(qr, { small: true }, (code) => process.stdout.write(`${code}\n`));
+        // also drop the raw payload next to the session so it can be rendered as a
+        // scannable image — half-block terminal art gets mangled by any log tail or copy.
+        try { writeFileSync(path.join(SESSION_DIR, 'last-qr.txt'), qr); } catch { /* cosmetic */ }
         console.log('\nWaiting for scan...\n');
       }
     }
@@ -527,6 +567,9 @@ async function startSocket() {
       closed = true;
       const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
       connectionState = 'disconnected';
+      // a pairing code is bound to the ref it was issued on — once that is gone the code
+      // silently stops working, so a reconnect must be free to mint a new one immediately
+      pairCodeRequested = 0;
 
       if (reason === DisconnectReason.loggedOut) {
         emitPairEvent({ event: 'error', error: 'logged_out', reason });
@@ -572,13 +615,8 @@ async function startSocket() {
     }
   });
 
-  sock.ev.on('message-receipt.update', (receipts) => {
-    for (const { key, receipt } of receipts || []) enqueueDeliveryStatus({ key, receipt });
-  });
-
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
-      if (update?.status !== undefined) enqueueDeliveryStatus({ key, update });
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
       const pollCreation = messageStore.get(pollCreationId);
@@ -627,6 +665,62 @@ async function startSocket() {
       enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
     }
   });
+
+  // ---- read-only group archive (WA_GROUP_LOG) -------------------------------
+  // Appends only. Never replies, never marks read, never touches sock.sendMessage.
+  const archiveMsg = (msg, src) => {
+    try {
+      const chatId = msg?.key?.remoteJid || '';
+      if (!chatId.endsWith('@g.us') || !groupLogWanted(chatId)) return;
+      const c = msg.message || {};
+      const text = c.conversation || c.extendedTextMessage?.text
+        || c.imageMessage?.caption || c.videoMessage?.caption
+        || c.documentMessage?.caption || c.documentMessage?.fileName || '';
+      const kind = Object.keys(c).find((k) => k !== 'messageContextInfo') || '';
+      if (!text && !kind) return;
+      // A reaction is an answer: the SEs acknowledge a hot-lead alert by reacting to it,
+      // and without the target id + emoji the archive cannot tell WHICH alert was acked.
+      // Logged as its own field; text stays empty so nothing downstream changes shape.
+      const reaction = c.reactionMessage
+        ? { to: c.reactionMessage.key?.id || '', emoji: String(c.reactionMessage.text || '') }
+        : null;
+      // An SE forwards a lead as a SCREENSHOT plus one line of text ("cari cikarang
+      // ya mas"): the routing intent is in the text, the lead's identity is only in
+      // the picture. Metadata alone makes those unanswerable, and the media key is
+      // not recoverable later, so the bytes have to be grabbed as the message lands.
+      // Live only — a history replay would re-fetch months of images on every reconnect.
+      let media = '';
+      if (src === 'live' && c.imageMessage) {
+        const groupMediaDir = groupArchivePath(chatId, 'media');
+        media = path.join(groupMediaDir, `${msg.key.id}.jpg`);
+        mkdirSync(groupMediaDir, { recursive: true });
+        downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
+          .then((buf) => { writeFileSync(media, buf); if (chatId === GROUP_LOG_IDS[0]) wakeQiscusReassign(); })
+          .catch((e) => console.error('[archive] image download failed:', e.message));
+      }
+      appendFileSync(groupArchivePath(chatId), JSON.stringify({
+        src, chatId, id: msg.key.id,
+        // messageTimestamp arrives as a Long on history sync and a number on live
+        ts: Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0),
+        from: msg.key.participant || chatId, fromMe: !!msg.key.fromMe,
+        pushName: msg.pushName || '', kind, text, media,
+        ...(reaction ? { reaction } : {}),
+      }) + '\n');
+      // The worker has its own flock lock. Wake it on the request text now and
+      // again once an accompanying screenshot is actually available.
+      if (chatId === GROUP_LOG_IDS[0]) wakeQiscusReassign();
+    } catch { /* archiving must never break the socket */ }
+  };
+
+  if (GROUP_LOG) {
+    sock.ev.on('messages.upsert', ({ messages }) => messages.forEach((m) => archiveMsg(m, 'live')));
+    // WhatsApp pushes the backlog once, right after linking, and again for any
+    // on-demand request. Miss this event and the only history that exists is gone.
+    sock.ev.on('messaging-history.set', ({ messages = [] }) => {
+      messages.forEach((m) => archiveMsg(m, 'history'));
+      console.log(`📥 history sync: ${messages.length} messages offered`);
+    });
+  }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
@@ -745,10 +839,8 @@ async function startSocket() {
             writeJsonLine({
               event: 'ignored',
               reason: 'self_chat_mode_rejects_non_self',
-              // Every other chat on the owner's own account lands here: full ids would turn
-              // bridge.log into a contact and group list (#149860).
-              chatId: redactWhatsAppId(chatId),
-              senderId: redactWhatsAppId(senderId),
+              chatId,
+              senderId,
             });
           } catch {}
           continue;
@@ -767,6 +859,7 @@ async function startSocket() {
             writeJsonLine({
               event: 'ignored',
               reason: isGroup ? 'group_policy_rejected' : 'allowlist_mismatch',
+              messageId: msg.key.id,
               chatId,
               senderId,
               senderAltId,
@@ -908,6 +1001,7 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
+app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -940,29 +1034,31 @@ app.use((req, res, next) => {
   next();
 });
 
-// Challenge-response identity proof: the adapter sends a fresh nonce and no credential, and
-// adopts this listener only when the returned HMAC shows it already holds the session secret.
-// Registered BEFORE the bearer gate so the adapter never discloses the secret to an impostor
-// that bound the port first (it could otherwise replay a reflected bearer as its own proof).
-app.get('/auth-proof', (req, res) => {
-  const challenge = req.headers['x-hermes-bridge-challenge'];
-  if (typeof challenge !== 'string' || !challenge) {
-    return res.status(400).json({ error: 'Missing bridge challenge' });
-  }
-  res.json({ authProof: bridgeAuthProof(BRIDGE_TOKEN, challenge) });
-});
-
-// Every other route (including /health and /messages — inbound text is as sensitive as outbound)
-// requires `Authorization: Bearer <HERMES_WHATSAPP_BRIDGE_TOKEN>`. JSON bodies are parsed only
-// after the gate so an unauthenticated caller cannot drive the body parser.
-app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
-app.use(express.json());
-
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
-  const msgs = messageQueue.splice(0, messageQueue.length).concat(deliveryQueue.splice(0, deliveryQueue.length));
+  const msgs = messageQueue.splice(0, messageQueue.length);
   res.json(msgs);
 });
+
+// A real contact must be addressed by LID. Sending to <number>@s.whatsapp.net
+// returns 200 with a message id, establishes Signal sessions with the recipient's
+// devices, and STILL never surfaces on their phone -- a silent drop that looks
+// identical to success at every layer. Verified 2026-09-03 on 6285224428617.
+// So: resolve pn -> LID before every send, and refuse a number that is not on
+// WhatsApp rather than reporting a delivery that will not happen.
+async function resolveChatId(chatId) {
+  const m = /^(\d+)@s\.whatsapp\.net$/.exec(String(chatId || ''));
+  if (!m) return { chatId };                       // groups, @lid, already correct
+  try {
+    const lid = await sock?.signalRepository?.lidMapping?.getLIDForPN(chatId);
+    if (lid) return { chatId: String(lid).includes('@') ? String(lid) : `${lid}@lid` };
+  } catch (e) { console.warn(`lid resolve failed for ${m[1]}: ${e?.message || e}`); }
+  try {
+    const [info] = (await sock.onWhatsApp(m[1])) || [];
+    if (!info?.exists) return { error: `number ${m[1]} is not on WhatsApp` };
+  } catch (e) { console.warn(`onWhatsApp check failed for ${m[1]}: ${e?.message || e}`); }
+  return { chatId };            // on WhatsApp but no LID known: send as given
+}
 
 // Send a message
 app.post('/send', async (req, res) => {
@@ -970,10 +1066,13 @@ app.post('/send', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, message, replyTo, mentions } = req.body;
-  if (!chatId || !message) {
+  const { chatId: rawChatId, message, replyTo, mentions } = req.body;
+  if (!rawChatId || !message) {
     return res.status(400).json({ error: 'chatId and message are required' });
   }
+  const resolved = await resolveChatId(rawChatId);
+  if (resolved.error) return res.status(400).json({ error: resolved.error });
+  const chatId = resolved.chatId;
 
   try {
     const chunks = splitLongMessage(formatOutgoingMessage(message));
@@ -1004,13 +1103,37 @@ app.post('/send', async (req, res) => {
   }
 });
 
+// React to a message. `participant` is the sender's JID and is REQUIRED in a group:
+// without it WhatsApp cannot resolve which message the reaction belongs to and the
+// reaction lands nowhere, silently. Send an empty emoji to remove a reaction.
+app.post('/react', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+  const { chatId: rawChatId, messageId, participant, emoji = '👍', fromMe = false } = req.body;
+  const chatId = (await resolveChatId(rawChatId)).chatId || rawChatId;
+  if (!chatId || !messageId) {
+    return res.status(400).json({ error: 'chatId and messageId are required' });
+  }
+  try {
+    const key = { remoteJid: chatId, id: messageId, fromMe: !!fromMe };
+    if (participant) key.participant = String(participant);
+    const sent = await sock.sendMessage(chatId, { react: { text: emoji, key } });
+    trackSentMessageId(sent);
+    res.json({ success: true, messageId: sent?.key?.id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Edit a previously sent message
 app.post('/edit', async (req, res) => {
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, messageId, message } = req.body;
+  const { chatId: rawChatId, messageId, message } = req.body;
+  const chatId = (await resolveChatId(rawChatId)).chatId || rawChatId;
   if (!chatId || !messageId || !message) {
     return res.status(400).json({ error: 'chatId, messageId, and message are required' });
   }
@@ -1044,7 +1167,8 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName, mentions } = req.body;
+  const { chatId: rawChatId, filePath, mediaType, caption, fileName, mentions } = req.body;
+  const chatId = (await resolveChatId(rawChatId)).chatId || rawChatId;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1202,6 +1326,26 @@ app.post('/typing', async (req, res) => {
   }
 });
 
+installGroupListRoute(app, groupListCache, () => !!sock && connectionState === 'connected');
+
+// Request older messages from the linked phone. Read-only: WhatsApp delivers the
+// result through messaging-history.set, which the archive listener above records.
+app.post('/history', async (req, res) => {
+  if (!sock || connectionState !== 'connected') return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  const { chatId, messageId, participant, timestamp } = req.body || {};
+  if (!groupLogWanted(chatId) || !messageId || !Number(timestamp)) {
+    return res.status(400).json({ error: 'archived chatId, messageId, and timestamp required' });
+  }
+  try {
+    const requestId = await sock.fetchMessageHistory(historyCount(req.body.count), {
+      remoteJid: chatId, id: messageId, fromMe: false, participant: participant || undefined,
+    }, Number(timestamp));
+    res.json({ success: true, requestId });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // Mark an inbound message as read only after the Python adapter has accepted
 // it through the authoritative DM/group/mention intake policy.
 app.post('/read', async (req, res) => {
@@ -1227,6 +1371,26 @@ app.post('/read', async (req, res) => {
 });
 
 // Chat info
+// Does this number exist on WhatsApp? Read-only: onWhatsApp() asks the server, it does
+// not send and does not create a chat. Used to screen form leads before an SE wastes a
+// call — a fake 08xx that passes the format regex still fails here.
+app.get('/check/:number', async (req, res) => {
+  const digits = String(req.params.number || '').replace(/\D/g, '');
+  if (!digits) return res.status(400).json({ error: 'number required' });
+  if (!sock) return res.status(503).json({ error: 'not connected' });
+  try {
+    const [info] = (await sock.onWhatsApp(digits)) || [];
+    res.json({
+      number: digits,
+      exists: !!info?.exists,
+      jid: info?.jid || null,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (e) {
+    res.status(502).json({ error: String(e?.message || e) });
+  }
+});
+
 app.get('/chat/:id', async (req, res) => {
   const chatId = req.params.id;
   const isGroup = chatId.endsWith('@g.us');
@@ -1250,8 +1414,6 @@ app.get('/chat/:id', async (req, res) => {
     participants: [],
   });
 });
-
-installGroupListRoute(app, groupListCache, () => !!sock && connectionState === 'connected');
 
 // Health check
 app.get('/health', (req, res) => {
@@ -1286,12 +1448,7 @@ if (PAIR_ONLY) {
     process.exit(1);
   });
 } else {
-  if (!BRIDGE_TOKEN) {
-    // Refusing beats serving: without a secret every local process could read and send as the user.
-    console.error('HERMES_WHATSAPP_BRIDGE_TOKEN is required; start the bridge through `hermes gateway`.');
-    process.exit(1);
-  }
-  const server = app.listen(PORT, '127.0.0.1', () => {
+  app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);
     if (ALLOWED_USERS.size > 0) {
@@ -1310,15 +1467,5 @@ if (PAIR_ONLY) {
     }
     console.log();
     scheduleReconnect(0);
-  });
-  // Without this handler an EADDRINUSE (an old bridge that has not released the port yet) crashes
-  // with a bare stack trace; the adapter's reconnect loop retried blind. Fail loudly and fast.
-  server.on('error', (err) => {
-    if (err && err.code === 'EADDRINUSE') {
-      console.error(`FATAL: port ${PORT} already in use on 127.0.0.1 — another bridge or process is listening there.`);
-    } else {
-      console.error(`FATAL: bridge HTTP server error: ${err && err.message ? err.message : err}`);
-    }
-    process.exit(1);
   });
 }
