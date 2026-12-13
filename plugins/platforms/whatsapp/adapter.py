@@ -605,6 +605,9 @@ _BRIDGE_PASSTHROUGH_ENV = (
     "WHATSAPP_MENTION_PATTERNS", "WHATSAPP_FREE_RESPONSE_CHATS", "WHATSAPP_DEBUG",
     "WHATSAPP_FORWARD_OWNER_MESSAGES", "WHATSAPP_MAX_MESSAGE_LENGTH",
     "WHATSAPP_CHUNK_DELAY_MS", "WHATSAPP_SEND_TIMEOUT_MS",
+    # Bridge-owned read-only group archiver (SESSION_DIR/group-log*.jsonl). Secondary
+    # profiles need it: the Qiscus reassign watcher tails the archive, not the socket.
+    "WA_GROUP_LOG",
 )
 # Everything a bridge bakes in at startup and never re-reads: the passthrough env plus the keys
 # _bridge_env() resolves itself (mode mirrors the --mode argv). Adoption must verify all of it,
