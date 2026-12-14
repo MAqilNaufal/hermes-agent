@@ -203,7 +203,11 @@ const wakeQiscusReassign = () => {
     child.unref();
   }
 };
-const DEFAULT_REPLY_PREFIX = '☤ *Hermes Agent*\n────────────\n';
+// Local delta: upstream stamps '☤ *Hermes Agent*\n────────────\n' on every bot-mode reply.
+// Aqil does not want the header in front of his messages; an empty default keeps
+// WHATSAPP_REPLY_PREFIX as the only opt-in. Self-message detection at the fromMe
+// branch falls back to recentlySentIds when the prefix is empty.
+const DEFAULT_REPLY_PREFIX = '';
 const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
   ? DEFAULT_REPLY_PREFIX
   : process.env.WHATSAPP_REPLY_PREFIX.replace(/\\n/g, '\n');
